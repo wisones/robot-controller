@@ -2,7 +2,7 @@
 import math
 from PyQt5.QtWidgets import QLabel
 from PyQt5.QtCore import pyqtSignal, Qt, QRectF, QPointF
-from PyQt5.QtGui import QPixmap, QPainter, QColor, QPen, QBrush, QFont
+from PyQt5.QtGui import QPixmap, QPainter, QColor, QPen, QBrush, QFont, QPolygonF
 
 class MapWidget(QLabel):
     # 信号：鼠标点击时发射像素坐标 (x, y)
@@ -39,6 +39,9 @@ class MapWidget(QLabel):
 
         # ---------- 目标点 ----------
         self.goal_points = []           # 每个元素为 (wx, wy) 世界坐标
+        self.navigation_goal_index = None
+        self.navigation_start = None
+        self.global_path = []
 
     # ==================== 鼠标事件 ====================
     def mousePressEvent(self, event):
@@ -126,6 +129,53 @@ class MapWidget(QLabel):
         self.goal_points = points
         self.update()
 
+    def set_navigation_segment(self, goal_index):
+        if goal_index == 0:
+            self.navigation_start = self._robot_position()
+        elif goal_index is None:
+            self.navigation_start = None
+        self.navigation_goal_index = goal_index
+        self.set_global_path([])
+
+    def set_global_path(self, points: list):
+        """更新当前导航路段的底盘规划路径。"""
+        self.global_path = points
+        self.update()
+
+    def _robot_position(self):
+        if self.robot_x is not None and self.robot_y is not None:
+            return self.robot_x, self.robot_y
+        return None
+
+    def _draw_route(self, painter, world_to_screen, map_rect):
+        if not self.goal_points:
+            return
+
+        preview_before = self.goal_points
+        preview_after = []
+        index = self.navigation_goal_index
+        has_global_path = index is not None and len(self.global_path) >= 2
+        if has_global_path:
+            preview_before = self.goal_points[:index]
+            preview_after = self.goal_points[index:]
+
+        start = self.navigation_start or self._robot_position()
+        if start is not None:
+            preview_before = [start, *preview_before]
+
+        painter.save()
+        painter.setClipRect(map_rect)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setPen(QPen(QColor("#4b78a8"), 2, Qt.DashLine))
+        for preview in (preview_before, preview_after):
+            if len(preview) >= 2:
+                painter.drawPolyline(QPolygonF([world_to_screen(x, y) for x, y in preview]))
+
+        if has_global_path:
+            painter.setPen(QPen(QColor("#0079d1"), 3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            painter.drawPolyline(QPolygonF([world_to_screen(x, y) for x, y in self.global_path]))
+        painter.restore()
+
     # ==================== 核心绘制 ====================
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -164,6 +214,11 @@ class MapWidget(QLabel):
         origin_y = self.map_origin_y
         img_h = self.map_img_height
 
+        def world_to_screen(wx, wy):
+            col = (wx - origin_x) / resolution
+            row = img_h - (wy - origin_y) / resolution
+            return QPointF(offset_x + col * scale, offset_y + row * scale)
+
         # 2. 绘制激光点云（绿色）
         if self.scan_points:
             pen_scan = QPen(QColor(0, 255, 0, 180))
@@ -177,17 +232,12 @@ class MapWidget(QLabel):
                 sy = offset_y + row * scale
                 painter.drawPoint(int(sx), int(sy))
 
+        self._draw_route(painter, world_to_screen, target_rect)
+
         # 3. 绘制机器人箭头（红色）
         if self.robot_x is not None and self.robot_y is not None:
-            wx = self.robot_x
-            wy = self.robot_y
-            col = (wx - origin_x) / resolution
-            row = img_h - (wy - origin_y) / resolution
-            sx = offset_x + col * scale
-            sy = offset_y + row * scale
-
             painter.save()
-            painter.translate(sx, sy)
+            painter.translate(world_to_screen(self.robot_x, self.robot_y))
             # 旋转：屏幕Y轴向下，需反向旋转并补偿90°使箭头默认指向右侧（地图X轴方向）
             painter.rotate(-math.degrees(self.robot_theta) + 90)
 
@@ -213,20 +263,17 @@ class MapWidget(QLabel):
             font.setPixelSize(12)
             painter.setFont(font)
             for i, (gx, gy) in enumerate(self.goal_points):
-                col = (gx - origin_x) / resolution
-                row = img_h - (gy - origin_y) / resolution
-                sx = offset_x + col * scale
-                sy = offset_y + row * scale
+                point = world_to_screen(gx, gy)
 
                 # 实心圆
                 pen_goal = QPen(QColor(255, 140, 0))
                 pen_goal.setWidth(3)
                 painter.setPen(pen_goal)
                 painter.setBrush(QBrush(QColor(255, 140, 0, 200)))
-                painter.drawEllipse(QPointF(sx, sy), 8, 8)
+                painter.drawEllipse(point, 8, 8)
 
                 # 序号
                 painter.setPen(QColor(255, 255, 255))
-                painter.drawText(int(sx) - 3, int(sy) - 10, str(i + 1))
+                painter.drawText(int(point.x()) - 3, int(point.y()) - 10, str(i + 1))
 
         painter.end()

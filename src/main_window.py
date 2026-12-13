@@ -347,6 +347,7 @@ class MainWindow(QMainWindow):
         self.tcp_client.scan_received.connect(self.on_scan_received)
         self.tcp_client.pose_received.connect(self.on_pose_received)
         self.tcp_client.navi_received.connect(self.on_navi_received)
+        self.tcp_client.global_path_received.connect(self.on_global_path_received)
 
     # ==================== TCP 回调 ====================
     def on_tcp_connected(self):
@@ -357,6 +358,7 @@ class MainWindow(QMainWindow):
         self.report_controller.set_tcp_connected(True)
 
     def on_tcp_disconnected(self):
+        self._reset_navigation()
         self.label_conn_status.setText("未连接")
         self.label_conn_status.setStyleSheet("color: orange; font-weight: bold;")
         self.status_bar.showMessage("底盘连接已断开")
@@ -512,7 +514,10 @@ class MainWindow(QMainWindow):
         except ValueError:
             self.status_bar.showMessage("请输入有效的坐标值")
             return
-        
+        if not (math.isfinite(wx) and math.isfinite(wy)):
+            self.status_bar.showMessage("请输入有效的坐标值")
+            return
+
         self.goal_points.append((wx, wy))
         self.map_widget.set_goal_points(self.goal_points)
         self.edit_coord_x.clear()
@@ -551,6 +556,7 @@ class MainWindow(QMainWindow):
         self.nav_state = 'navigating'
         self.fail_count = 0
         self.tcp_client.send_command({"CMD": "CMD_SUB_NAVI"})
+        self.tcp_client.send_command({"CMD": "CMD_SUB_GLOBAL_PATH"})
         self._send_next_goal()
 
     def _send_next_goal(self):
@@ -562,14 +568,47 @@ class MainWindow(QMainWindow):
             self._finish_navigation()
             return
         wx, wy, theta = self.navi_queue[self.current_navi_index]
+        self.map_widget.set_navigation_segment(self.current_navi_index)
         self.tcp_client.send_command({"CMD": "CMD_NAV_BY_POSE2D", "X": wx, "Y": wy, "THETA": theta})
         self.status_bar.showMessage(f"前往目标点 {self.current_navi_index+1}/{len(self.navi_queue)}")
 
-    def _finish_navigation(self):
+    def on_global_path_received(self, data: dict):
+        if self.nav_state != 'navigating':
+            return
+
+        raw_path = data.get("GLOBAL_PATH")
+        if not isinstance(raw_path, list):
+            return
+        try:
+            path = [(float(point["X"]), float(point["Y"])) for point in raw_path]
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return
+        if any(not (math.isfinite(x) and math.isfinite(y)) for x, y in path):
+            return
+
+        index = self.current_navi_index
+        if index > 0 and path:
+            # 路径报文没有任务 ID。切换路段后，忽略终点仍指向上一目标的上报。
+            previous_goal = self.navi_queue[index - 1][:2]
+            current_goal = self.navi_queue[index][:2]
+            previous_distance = math.dist(path[-1], previous_goal)
+            if previous_distance <= 0.001 and previous_distance < math.dist(path[-1], current_goal):
+                return
+
+        self.map_widget.set_global_path(path)
+
+    def _reset_navigation(self):
+        was_navigating = self.nav_state == 'navigating'
         self.nav_state = 'idle'
         self.navi_queue.clear()
         self.current_navi_index = 0
         self.fail_count = 0
+        self.map_widget.set_navigation_segment(None)
+        if was_navigating and self.tcp_client.is_connected:
+            self.tcp_client.send_command({"CMD": "CMD_CANCEL_SUB_GLOBAL_PATH"})
+
+    def _finish_navigation(self):
+        self._reset_navigation()
         self.status_bar.showMessage("顺序导航完成")
 
     def on_navi_received(self, data: dict):
@@ -586,18 +625,13 @@ class MainWindow(QMainWindow):
             self.current_navi_index += 1
             self._send_next_goal()
         elif status == "CANCELLED":
+            self._reset_navigation()
             self.status_bar.showMessage("导航被取消")
-            self.nav_state = 'idle'
-            self.navi_queue.clear()
-            self.fail_count = 0
 
     def on_cancel_navi(self):
         if self.nav_state != 'idle':
             self.tcp_client.send_command({"CMD": "CMD_NAV_CANCEL"})
-        self.nav_state = 'idle'
-        self.navi_queue.clear()
-        self.current_navi_index = 0
-        self.fail_count = 0
+        self._reset_navigation()
         self.status_bar.showMessage("导航已取消")
 
     # ==================== 连接 / Ping ====================

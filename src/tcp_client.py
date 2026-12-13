@@ -57,6 +57,7 @@ class RobotTCPClient(QObject):
         self.heartbeat_timer.stop()
         self._recv_timer.stop()
         self._connected = False
+        self.buffer = b''
         if self.sock:
             try:
                 self.sock.close()
@@ -94,9 +95,11 @@ class RobotTCPClient(QObject):
             return
         try:
             data = self.sock.recv(4096)
-            if data:
-                self.buffer += data
-                self._parse_buffer()
+            if not data:
+                self.disconnect()
+                return
+            self.buffer += data
+            self._parse_buffer()
         except BlockingIOError:
             pass
         except ConnectionError as e:
