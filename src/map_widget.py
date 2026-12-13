@@ -39,9 +39,9 @@ class MapWidget(QLabel):
 
         # ---------- 目标点 ----------
         self.goal_points = []           # 每个元素为 (wx, wy) 世界坐标
-        self.navigation_goal_index = None
-        self.navigation_start = None
+        self.remaining_goals = None     # None 表示选点预览，空列表表示导航结束
         self.global_path = []
+        self._global_path_progress = (0, 0.0)
 
     # ==================== 鼠标事件 ====================
     def mousePressEvent(self, event):
@@ -122,24 +122,30 @@ class MapWidget(QLabel):
         self.robot_x = x
         self.robot_y = y
         self.robot_theta = theta
+        self._advance_global_path()
         self.update()
 
     def set_goal_points(self, points: list):
         """设置目标点列表，每个元素为 (wx, wy)"""
         self.goal_points = points
+        if self.remaining_goals == []:
+            self.remaining_goals = None
         self.update()
 
-    def set_navigation_segment(self, goal_index):
-        if goal_index == 0:
-            self.navigation_start = self._robot_position()
-        elif goal_index is None:
-            self.navigation_start = None
-        self.navigation_goal_index = goal_index
-        self.set_global_path([])
+    def set_navigation_goals(self, remaining_goals):
+        """更新导航中的待到达点，首个点是当前目标。"""
+        self.remaining_goals = remaining_goals
+        self.global_path = []
+        self._global_path_progress = (0, 0.0)
+        self.update()
 
     def set_global_path(self, points: list):
         """更新当前导航路段的底盘规划路径。"""
+        if points == self.global_path:
+            return
         self.global_path = points
+        self._global_path_progress = (0, 0.0)
+        self._advance_global_path()
         self.update()
 
     def _robot_position(self):
@@ -147,33 +153,61 @@ class MapWidget(QLabel):
             return self.robot_x, self.robot_y
         return None
 
-    def _draw_route(self, painter, world_to_screen, map_rect):
-        if not self.goal_points:
+    def _advance_global_path(self):
+        position = self._robot_position()
+        if position is None or len(self.global_path) < 2:
             return
 
-        preview_before = self.goal_points
-        preview_after = []
-        index = self.navigation_goal_index
-        has_global_path = index is not None and len(self.global_path) >= 2
-        if has_global_path:
-            preview_before = self.goal_points[:index]
-            preview_after = self.goal_points[index:]
+        robot_x, robot_y = position
+        start_index, start_fraction = self._global_path_progress
+        best_distance = math.inf
+        # 将位姿投影到剩余折线，避免重复上报或位姿抖动恢复已经走过的路径。
+        for index in range(start_index, len(self.global_path) - 1):
+            x, y = self.global_path[index]
+            end_x, end_y = self.global_path[index + 1]
+            dx, dy = end_x - x, end_y - y
+            length_squared = dx * dx + dy * dy
+            if length_squared == 0:
+                continue
+            fraction = ((robot_x - x) * dx + (robot_y - y) * dy) / length_squared
+            minimum = start_fraction if index == start_index else 0.0
+            fraction = max(minimum, min(1.0, fraction))
+            distance = math.hypot(robot_x - (x + dx * fraction), robot_y - (y + dy * fraction))
+            if distance < best_distance:
+                best_distance = distance
+                self._global_path_progress = (index, fraction)
 
-        start = self.navigation_start or self._robot_position()
-        if start is not None:
-            preview_before = [start, *preview_before]
+    def _remaining_global_path(self, position):
+        if position is None:
+            return self.global_path
+        index, fraction = self._global_path_progress
+        x, y = self.global_path[index]
+        end_x, end_y = self.global_path[index + 1]
+        projected = (x + (end_x - x) * fraction, y + (end_y - y) * fraction)
+        return [position, projected, *self.global_path[index + 1:]]
+
+    def _draw_route(self, painter, world_to_screen, map_rect):
+        goals = self.goal_points if self.remaining_goals is None else self.remaining_goals
+        if not goals:
+            return
+
+        position = self._robot_position()
+        has_global_path = self.remaining_goals is not None and len(self.global_path) >= 2
+        preview = goals
+        if not has_global_path and position is not None:
+            preview = [position, *goals]
 
         painter.save()
         painter.setClipRect(map_rect)
         painter.setRenderHint(QPainter.Antialiasing, True)
-        painter.setPen(QPen(QColor("#4b78a8"), 2, Qt.DashLine))
-        for preview in (preview_before, preview_after):
-            if len(preview) >= 2:
-                painter.drawPolyline(QPolygonF([world_to_screen(x, y) for x, y in preview]))
+        if len(preview) >= 2:
+            painter.setPen(QPen(QColor("#4b78a8"), 2, Qt.DashLine))
+            painter.drawPolyline(QPolygonF([world_to_screen(x, y) for x, y in preview]))
 
         if has_global_path:
+            path = self._remaining_global_path(position)
             painter.setPen(QPen(QColor("#0079d1"), 3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-            painter.drawPolyline(QPolygonF([world_to_screen(x, y) for x, y in self.global_path]))
+            painter.drawPolyline(QPolygonF([world_to_screen(x, y) for x, y in path]))
         painter.restore()
 
     # ==================== 核心绘制 ====================

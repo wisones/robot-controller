@@ -568,7 +568,8 @@ class MainWindow(QMainWindow):
             self._finish_navigation()
             return
         wx, wy, theta = self.navi_queue[self.current_navi_index]
-        self.map_widget.set_navigation_segment(self.current_navi_index)
+        remaining_goals = [(x, y) for x, y, _ in self.navi_queue[self.current_navi_index:]]
+        self.map_widget.set_navigation_goals(remaining_goals)
         self.tcp_client.send_command({"CMD": "CMD_NAV_BY_POSE2D", "X": wx, "Y": wy, "THETA": theta})
         self.status_bar.showMessage(f"前往目标点 {self.current_navi_index+1}/{len(self.navi_queue)}")
 
@@ -597,18 +598,19 @@ class MainWindow(QMainWindow):
 
         self.map_widget.set_global_path(path)
 
-    def _reset_navigation(self):
+    def _reset_navigation(self, *, completed=False):
         was_navigating = self.nav_state == 'navigating'
         self.nav_state = 'idle'
         self.navi_queue.clear()
         self.current_navi_index = 0
         self.fail_count = 0
-        self.map_widget.set_navigation_segment(None)
-        if was_navigating and self.tcp_client.is_connected:
-            self.tcp_client.send_command({"CMD": "CMD_CANCEL_SUB_GLOBAL_PATH"})
+        if was_navigating:
+            self.map_widget.set_navigation_goals([] if completed else None)
+            if self.tcp_client.is_connected:
+                self.tcp_client.send_command({"CMD": "CMD_CANCEL_SUB_GLOBAL_PATH"})
 
     def _finish_navigation(self):
-        self._reset_navigation()
+        self._reset_navigation(completed=True)
         self.status_bar.showMessage("顺序导航完成")
 
     def on_navi_received(self, data: dict):
